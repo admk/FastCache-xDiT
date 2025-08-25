@@ -38,7 +38,7 @@ def parse_args():
     parser.add_argument("--width", type=int, default=768)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cache_methods", type=str, nargs="+", 
-                        choices=["None", "Fast", "Fb", "Tea", "All"], 
+                        choices=["None", "Fast", "Fb", "Tea", "Taylor", "All"], 
                         default=["All"])
     parser.add_argument("--cache_ratio_threshold", type=float, default=0.15) #0.05
     parser.add_argument("--motion_threshold", type=float, default=0.1)
@@ -57,7 +57,7 @@ def parse_args():
     
     # 如果选择了All，则测试所有缓存方法
     if "All" in args.cache_methods:
-        args.cache_methods = ["None", "Fast", "Fb", "Tea"]
+        args.cache_methods = ["None", "Fast", "Fb", "Tea", "Taylor"]
     
     return args
 

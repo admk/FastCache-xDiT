@@ -17,6 +17,7 @@ def create_cached_transformer_blocks(use_cache, transformer, rel_l1_thresh, retu
         "Fb": utils.FBCachedTransformerBlocks,
         "Tea": utils.TeaCachedTransformerBlocks,
         "Fast": utils.FastCachedTransformerBlocks,
+        "Taylor": utils.TaylorSeerCachedTransformerBlocks,
     }.get(use_cache)
 
     if not cached_transformer_class:
@@ -34,6 +35,18 @@ def create_cached_transformer_blocks(use_cache, transformer, rel_l1_thresh, retu
             motion_threshold=motion_threshold,
             enable_enhanced_linear_approx=enable_enhanced_linear_approx,
             significance_level=significance_level,
+            name=TRANSFORMER_ADAPTER_REGISTRY.get(type(transformer)),
+        )
+    # TaylorSeer has specific parameters
+    elif use_cache == "Taylor":
+        return cached_transformer_class(
+            transformer.transformer_blocks,
+            transformer.single_transformer_blocks,
+            transformer=transformer,
+            rel_l1_thresh=rel_l1_thresh,
+            return_hidden_states_first=return_hidden_states_first,
+            num_steps=num_steps,
+            max_order=1,  # Taylor series expansion order
             name=TRANSFORMER_ADAPTER_REGISTRY.get(type(transformer)),
         )
     else:

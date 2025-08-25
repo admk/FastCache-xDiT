@@ -685,3 +685,209 @@ class FastCachedTransformerBlocks(CachedTransformerBlocks):
             return float('inf')
             
         return (diff_norm / prev_norm).item()
+
+
+class TaylorSeerCachedTransformerBlocks(CachedTransformerBlocks):
+    def __init__(
+        self,
+        transformer_blocks,
+        single_transformer_blocks=None,
+        *,
+        transformer=None,
+        rel_l1_thresh=0.15,  # Default threshold for TaylorSeer
+        max_order=1,  # Maximum order of Taylor series expansion
+        return_hidden_states_first=True,
+        num_steps=-1,
+        name="default",
+        callbacks: Optional[List[CacheCallback]] = None,
+    ):
+        super().__init__(transformer_blocks,
+                       single_transformer_blocks=single_transformer_blocks,
+                       transformer=transformer,
+                       rel_l1_thresh=rel_l1_thresh,
+                       num_steps=num_steps,
+                       return_hidden_states_first=return_hidden_states_first,
+                       name=name,
+                       callbacks=callbacks)
+        
+        # TaylorSeer specific parameters
+        self.max_order = max_order
+        self.register_buffer("cache_hits", torch.tensor(0).cuda())
+        self.register_buffer("total_steps", torch.tensor(0).cuda())
+        
+        # Cache storage for Taylor series expansion
+        # Store derivatives for different orders
+        self.cache = {}
+        
+        # Track activated steps for derivative calculation
+        self.activated_steps = [0]
+        self.first_enhance = 3
+        
+        # For statistics
+        self.layer_cache_hits = {}
+        
+    def get_start_idx(self) -> int:
+        return 0  # Process all blocks when not caching
+    
+    def are_two_tensor_similar(self, t1: torch.Tensor, t2: torch.Tensor, threshold: float) -> torch.Tensor:
+        """Using TaylorSeer's prediction accuracy metric for caching decision"""
+        if t1 is None or t2 is None:
+            return torch.tensor(False, dtype=torch.bool).cuda()
+            
+        # For TaylorSeer, we check if prediction accuracy is sufficient
+        prediction_error = self.compute_prediction_error(t1, t2)
+        use_cache = prediction_error <= threshold
+        
+        # Update cache hits counter
+        self.total_steps += 1
+        self.cache_hits += use_cache.int()
+        
+        return use_cache
+    
+    def compute_prediction_error(self, current, predicted):
+        """Compute the error between current and predicted values"""
+        if current is None or predicted is None:
+            return float('inf')
+            
+        # Compute relative error
+        diff_norm = torch.norm(current - predicted, p='fro')
+        current_norm = torch.norm(current, p='fro')
+        
+        if current_norm == 0:
+            return float('inf')
+            
+        return (diff_norm / current_norm).item()
+    
+    def taylor_cache_init(self, stream, layer, module):
+        """Initialize Taylor cache and allocate storage for different-order derivatives"""
+        if stream not in self.cache:
+            self.cache[stream] = {}
+        if layer not in self.cache[stream]:
+            self.cache[stream][layer] = {}
+        if module not in self.cache[stream][layer]:
+            self.cache[stream][layer][module] = {}
+    
+    def derivative_approximation(self, stream, layer, module, feature, difference_distance):
+        """Compute derivative approximation using finite differences"""
+        updated_taylor_factors = {}
+        updated_taylor_factors[0] = feature
+        
+        for i in range(self.max_order):
+            if i in self.cache[stream][layer][module] and self.cnt.item() > self.first_enhance - 2:
+                updated_taylor_factors[i + 1] = (updated_taylor_factors[i] - self.cache[stream][layer][module][i]) / difference_distance
+            else:
+                break
+        
+        self.cache[stream][layer][module] = updated_taylor_factors
+    
+    def taylor_formula(self, stream, layer, module, x):
+        """Compute Taylor expansion prediction"""
+        if stream not in self.cache or layer not in self.cache[stream] or module not in self.cache[stream][layer]:
+            return None
+            
+        output = torch.zeros_like(self.cache[stream][layer][module][0])
+        
+        for i in range(len(self.cache[stream][layer][module])):
+            factorial = math.factorial(i)
+            term = (1 / factorial) * self.cache[stream][layer][module][i] * (x ** i)
+            output += term
+        
+        return output
+    
+    def get_modulated_inputs(self, hidden_states, encoder_hidden_states, *args, **kwargs):
+        # Store current hidden states for later comparisons
+        prev_hidden_states = self.cache_context.prev_hidden_states
+        
+        # Update activated steps
+        if len(self.activated_steps) > 1:
+            self.activated_steps.append(self.cnt.item())
+        
+        # Store for next iteration
+        self.cache_context.prev_hidden_states = hidden_states.detach().clone()
+        
+        return hidden_states, prev_hidden_states, hidden_states, encoder_hidden_states
+    
+    def process_blocks(self, start_idx: int, hidden: torch.Tensor, encoder: torch.Tensor, *args, **kwargs):
+        """Override to implement TaylorSeer prediction"""
+        # Get current timestep information
+        current_step = self.cnt.item()
+        timestep = kwargs.get('timestep', current_step)
+        
+        # Try to predict using Taylor series expansion for each block
+        stream = "double_stream"  # Default stream type
+        current_hidden, current_encoder = hidden, encoder
+        
+        # Process through transformer blocks with TaylorSeer prediction
+        for i, block in enumerate(self.transformer_blocks[start_idx:], start=start_idx):
+            layer = i
+            
+            # Initialize cache for this layer and module
+            self.taylor_cache_init(stream, layer, "total")
+            
+            # Try to use Taylor prediction
+            if len(self.activated_steps) >= 2 and current_step > 0:
+                difference_distance = self.activated_steps[-1] - self.activated_steps[-2]
+                x = current_step - self.activated_steps[-1]
+                
+                if difference_distance != 0:
+                    # Get prediction from Taylor formula
+                    predicted = self.taylor_formula(stream, layer, "total", x)
+                    
+                    if predicted is not None:
+                        prediction_error = self.compute_prediction_error(current_hidden, predicted)
+                        if prediction_error <= self.rel_l1_thresh:
+                            # Use prediction instead of full computation
+                            current_hidden = predicted
+                            continue
+            
+            # If prediction is not available or not accurate enough, perform full computation
+            original_hidden = current_hidden.clone()
+            current_hidden, current_encoder = block(current_hidden, current_encoder, *args, **kwargs)
+            current_hidden, current_encoder = (current_hidden, current_encoder) if self.return_hidden_states_first else (current_encoder, current_hidden)
+            
+            # Update derivatives if we have enough history
+            if len(self.activated_steps) >= 2 and current_step > 0:
+                difference_distance = self.activated_steps[-1] - self.activated_steps[-2]
+                if difference_distance != 0:
+                    self.derivative_approximation(stream, layer, "total", current_hidden, difference_distance)
+        
+        # Process single transformer blocks if they exist
+        if self.single_transformer_blocks:
+            stream = "single_stream"
+            current_hidden = torch.cat([current_encoder, current_hidden], dim=1)
+            
+            for i, block in enumerate(self.single_transformer_blocks):
+                layer = i
+                
+                # Initialize cache for this layer and module
+                self.taylor_cache_init(stream, layer, "total")
+                
+                # Try to use Taylor prediction
+                if len(self.activated_steps) >= 2 and current_step > 0:
+                    difference_distance = self.activated_steps[-1] - self.activated_steps[-2]
+                    x = current_step - self.activated_steps[-1]
+                    
+                    if difference_distance != 0:
+                        # Get prediction from Taylor formula
+                        predicted = self.taylor_formula(stream, layer, "total", x)
+                        
+                        if predicted is not None:
+                            prediction_error = self.compute_prediction_error(current_hidden, predicted)
+                            if prediction_error <= self.rel_l1_thresh:
+                                # Use prediction instead of full computation
+                                current_hidden = predicted
+                                continue
+                
+                # If prediction is not available or not accurate enough, perform full computation
+                original_hidden = current_hidden.clone()
+                current_hidden = block(current_hidden, *args, **kwargs)
+                
+                # Update derivatives if we have enough history
+                if len(self.activated_steps) >= 2 and current_step > 0:
+                    difference_distance = self.activated_steps[-1] - self.activated_steps[-2]
+                    if difference_distance != 0:
+                        self.derivative_approximation(stream, layer, "total", current_hidden, difference_distance)
+            
+            current_encoder, current_hidden = current_hidden.split([current_encoder.shape[1], current_hidden.shape[1] - current_encoder.shape[1]], dim=1)
+        
+        return current_hidden, current_encoder
